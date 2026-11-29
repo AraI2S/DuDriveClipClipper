@@ -1,4 +1,4 @@
-﻿# Baidu Pan Clipboard Cleaner v1.0.1
+﻿# Baidu Pan Clipboard Cleaner v1.0.2
 # Windows PowerShell 5.1, .NET Framework 4.x, Windows 10/11
 # Start using Start.vbs for a windowless background tray application.
 param([switch]$SelfTest)
@@ -22,6 +22,9 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
 using System.Diagnostics;
 using System.Threading.Tasks;
 using System.Text;
@@ -49,6 +52,9 @@ namespace BaiduPanClipboardCleaner
         [DllImport("user32.dll", EntryPoint = "SetProcessDpiAwarenessContext", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
     }
 
     // Native clipboard transaction: check the sequence while holding the clipboard lock.
@@ -274,11 +280,457 @@ namespace BaiduPanClipboardCleaner
         }
     }
 
+    // Standalone PNG tray icon support. All operations run on the WinForms STA thread.
+    internal static class TrayPng
+    {
+        private const int MaxDimension = 4096;
+        private const long MaxFileBytes = 32L * 1024 * 1024;
+        private static readonly byte[] Header = { 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82 };
+
+        // A missing file is different from an unreadable or broken file. The latter
+        // must not silently discard the currently working icon or try a lower priority file.
+        internal static Bitmap Load(string root)
+        {
+            foreach (string name in new string[] { "Icon.png", "Icon" })
+            {
+                FileStream stream;
+                try { stream = new FileStream(Path.Combine(root, name), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+                catch (FileNotFoundException) { continue; }
+                catch (DirectoryNotFoundException) { continue; }
+                using (stream)
+                {
+                    if (stream.Length < 24 || stream.Length > MaxFileBytes) throw new InvalidDataException("PNG 文件大小超出限制或文件不完整");
+                    byte[] head = new byte[24];
+                    int read = 0;
+                    while (read < head.Length)
+                    {
+                        int n = stream.Read(head, read, head.Length - read);
+                        if (n == 0) throw new EndOfStreamException();
+                        read += n;
+                    }
+                    for (int i = 0; i < Header.Length; i++)
+                        if (head[i] != Header[i]) throw new InvalidDataException("文件不是有效的 PNG");
+                    uint w = BigEndian(head, 16), h = BigEndian(head, 20);
+                    if (w == 0 || h == 0 || w > MaxDimension || h > MaxDimension)
+                        throw new InvalidDataException("PNG 尺寸超出 4096 × 4096 限制");
+                    stream.Position = 0;
+                    using (Image decoded = Image.FromStream(stream, false, true))
+                    {
+                        if (decoded.RawFormat.Guid != ImageFormat.Png.Guid || decoded.Width != (int)w || decoded.Height != (int)h)
+                            throw new InvalidDataException("PNG 图像格式或尺寸无效");
+                        // Draw into our own bitmap while the decoder stream is open.
+                        // After returning, no decoder or file handle is retained.
+                        Bitmap copy = new Bitmap((int)w, (int)h, PixelFormat.Format32bppPArgb);
+                        try
+                        {
+                            using (Graphics g = Graphics.FromImage(copy))
+                            {
+                                g.CompositingMode = CompositingMode.SourceCopy;
+                                g.DrawImage(decoded, new Rectangle(0, 0, copy.Width, copy.Height), 0, 0, decoded.Width, decoded.Height, GraphicsUnit.Pixel);
+                            }
+                            return copy;
+                        }
+                        catch { copy.Dispose(); throw; }
+                    }
+                }
+            }
+            return null;
+        }
+        private static uint BigEndian(byte[] bytes, int p)
+        {
+            return ((uint)bytes[p] << 24) | ((uint)bytes[p + 1] << 16) | ((uint)bytes[p + 2] << 8) | bytes[p + 3];
+        }
+
+        internal static Bitmap Render(Bitmap source, Size size)
+        {
+            Bitmap canvas = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+            try
+            {
+                double scale = Math.Min((double)size.Width / source.Width, (double)size.Height / source.Height);
+                int w = Math.Max(1, Math.Min(size.Width, (int)Math.Round(source.Width * scale)));
+                int h = Math.Max(1, Math.Min(size.Height, (int)Math.Round(source.Height * scale)));
+                Rectangle target = new Rectangle((size.Width - w) / 2, (size.Height - h) / 2, w, h);
+                using (Graphics g = Graphics.FromImage(canvas))
+                using (ImageAttributes attrs = new ImageAttributes())
+                {
+                    g.Clear(Color.Transparent);
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    attrs.SetWrapMode(WrapMode.TileFlipXY);
+                    g.DrawImage(source, target, 0, 0, source.Width, source.Height, GraphicsUnit.Pixel, attrs);
+                }
+                return canvas;
+            }
+            catch { canvas.Dispose(); throw; }
+        }
+    }
+
+    internal sealed class OwnedTrayIcon : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct BitmapInfo
+        {
+            public uint size;
+            public int width, height;
+            public ushort planes, bitCount;
+            public uint compression, sizeImage;
+            public int xPels, yPels;
+            public uint clrUsed, clrImportant;
+            public uint color0, color1;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IconInfo
+        {
+            [MarshalAs(UnmanagedType.Bool)] public bool isIcon;
+            public uint xHotspot, yHotspot;
+            public IntPtr mask, color;
+        }
+        [DllImport("gdi32.dll", SetLastError = true)]
+        internal static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapInfo info, uint usage, out IntPtr bits, IntPtr section, uint offset);
+        [DllImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool DeleteObject(IntPtr handle);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr CreateIconIndirect(ref IconInfo info);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DestroyIcon(IntPtr handle);
+
+        private IntPtr handle;
+        internal Icon Value { get; private set; }
+        private OwnedTrayIcon(IntPtr h)
+        {
+            // FromHandle is non-owning; retain the native handle until NotifyIcon
+            // has switched away from it. Dispose the wrapper and DestroyIcon once.
+            Value = Icon.FromHandle(h);
+            handle = h;
+        }
+        internal static OwnedTrayIcon Create(Bitmap bitmap)
+        {
+            int w = bitmap.Width, h = bitmap.Height;
+            IntPtr color = IntPtr.Zero, mask = IntPtr.Zero, icon = IntPtr.Zero;
+            try
+            {
+                BitmapInfo ci = new BitmapInfo { size = 40, width = w, height = -h, planes = 1, bitCount = 32 };
+                IntPtr colorBits;
+                color = CreateDIBSection(IntPtr.Zero, ref ci, 0, out colorBits, IntPtr.Zero, 0);
+                if (color == IntPtr.Zero || colorBits == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                BitmapInfo mi = new BitmapInfo { size = 40, width = w, height = -h, planes = 1, bitCount = 1, clrUsed = 2, color1 = 0x00FFFFFF };
+                IntPtr maskBits;
+                mask = CreateDIBSection(IntPtr.Zero, ref mi, 0, out maskBits, IntPtr.Zero, 0);
+                if (mask == IntPtr.Zero || maskBits == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                int maskStride = ((w + 31) / 32) * 4;
+                byte[] maskData = new byte[maskStride * h];
+                byte[] row = new byte[w * 4];
+                BitmapData pixels = bitmap.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+                try
+                {
+                    for (int y = 0; y < h; y++)
+                    {
+                        Marshal.Copy(IntPtr.Add(pixels.Scan0, y * pixels.Stride), row, 0, row.Length);
+                        // Win32 alpha icons use premultiplied BGRA; keep transparent pixels
+                        // transparent even in the legacy AND-mask rendering path.
+                        for (int x = 0; x < w; x++)
+                            if (row[x * 4 + 3] == 0) maskData[y * maskStride + x / 8] |= (byte)(0x80 >> (x % 8));
+                        Marshal.Copy(row, 0, IntPtr.Add(colorBits, y * row.Length), row.Length);
+                    }
+                }
+                finally { bitmap.UnlockBits(pixels); }
+                Marshal.Copy(maskData, 0, maskBits, maskData.Length);
+                IconInfo ii = new IconInfo { isIcon = true, color = color, mask = mask };
+                icon = CreateIconIndirect(ref ii);
+                if (icon == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                OwnedTrayIcon result = new OwnedTrayIcon(icon);
+                icon = IntPtr.Zero;
+                return result;
+            }
+            finally
+            {
+                if (icon != IntPtr.Zero) DestroyIcon(icon);
+                if (mask != IntPtr.Zero) DeleteObject(mask);
+                if (color != IntPtr.Zero) DeleteObject(color);
+            }
+        }
+        public void Dispose()
+        {
+            if (handle == IntPtr.Zero) return;
+            IntPtr old = handle;
+            handle = IntPtr.Zero;
+            try { if (Value != null) Value.Dispose(); }
+            finally { Value = null; DestroyIcon(old); }
+        }
+    }
+
+    internal static class TrayDpi
+    {
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string className, string windowName);
+        [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+        [DllImport("user32.dll")] private static extern uint GetDpiForSystem();
+        [DllImport("user32.dll")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+        [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+        internal static Size CurrentSize()
+        {
+            const int CX = 49, CY = 50; // SM_CXSMICON / SM_CYSMICON
+            try
+            {
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                uint dpi = tray == IntPtr.Zero ? 0 : GetDpiForWindow(tray);
+                if (dpi == 0) dpi = GetDpiForSystem();
+                int w = GetSystemMetricsForDpi(CX, dpi == 0 ? 96U : dpi);
+                int h = GetSystemMetricsForDpi(CY, dpi == 0 ? 96U : dpi);
+                if (w > 0 && h > 0) return new Size(Math.Min(256, w), Math.Min(256, h));
+            }
+            catch (EntryPointNotFoundException) { }
+            catch (DllNotFoundException) { }
+            int fallbackW = GetSystemMetrics(CX), fallbackH = GetSystemMetrics(CY);
+            return new Size(fallbackW > 0 ? Math.Min(256, fallbackW) : 16, fallbackH > 0 ? Math.Min(256, fallbackH) : 16);
+        }
+    }
+
+    internal enum IconReloadResult { Custom, Default, Failed }
+    internal sealed class TrayIconController : IDisposable
+    {
+        private readonly NotifyIcon tray;
+        private readonly string root;
+        private readonly Timer dpiTimer;
+        private Bitmap source;
+        private OwnedTrayIcon current;
+        private Size renderedSize;
+        internal bool IsCustom { get { return current != null; } }
+        internal string LastError { get; private set; }
+        internal TrayIconController(NotifyIcon tray, string root)
+        {
+            this.tray = tray;
+            this.root = root;
+            dpiTimer = new Timer();
+            dpiTimer.Interval = 2000;
+            dpiTimer.Tick += OnDpiTick;
+        }
+        internal IconReloadResult Reload()
+        {
+            Bitmap candidate = null;
+            OwnedTrayIcon next = null;
+            try
+            {
+                candidate = TrayPng.Load(root);
+                if (candidate == null)
+                {
+                    Assign(SystemIcons.Information);
+                    ReleaseCurrent();
+                    dpiTimer.Stop();
+                    LastError = null;
+                    return IconReloadResult.Default;
+                }
+                Size size = TrayDpi.CurrentSize();
+                using (Bitmap render = TrayPng.Render(candidate, size)) next = OwnedTrayIcon.Create(render);
+                // Transactional swap: leave the old source and handle intact until the new one is assigned.
+                Assign(next.Value);
+                ReleaseCurrent();
+                current = next; next = null;
+                source = candidate; candidate = null;
+                renderedSize = size;
+                dpiTimer.Start();
+                LastError = null;
+                return IconReloadResult.Custom;
+            }
+            catch (Exception ex)
+            {
+                LastError = ex.Message;
+                return IconReloadResult.Failed;
+            }
+            finally
+            {
+                if (next != null) next.Dispose();
+                if (candidate != null) candidate.Dispose();
+            }
+        }
+        private void Assign(Icon next)
+        {
+            Icon previous = tray.Icon;
+            try { tray.Icon = next; }
+            catch
+            {
+                // NotifyIcon may already have assigned its managed field before the shell call fails.
+                try { tray.Icon = previous; } catch { }
+                throw;
+            }
+        }
+        private void OnDpiTick(object sender, EventArgs e)
+        {
+            if (source == null) return;
+            try { RefreshSize(TrayDpi.CurrentSize()); }
+            catch { /* Keep the last valid icon; retry on a later tick. */ }
+        }
+        internal void RefreshSize(Size size)
+        {
+            if (source == null || size == renderedSize) return;
+            OwnedTrayIcon next = null;
+            try
+            {
+                using (Bitmap render = TrayPng.Render(source, size)) next = OwnedTrayIcon.Create(render);
+                Assign(next.Value);
+                OwnedTrayIcon old = current;
+                current = next; next = null;
+                renderedSize = size;
+                if (old != null) old.Dispose();
+            }
+            finally { if (next != null) next.Dispose(); }
+        }
+        private void ReleaseCurrent()
+        {
+            if (current != null) { current.Dispose(); current = null; }
+            if (source != null) { source.Dispose(); source = null; }
+        }
+        public void Dispose()
+        {
+            dpiTimer.Stop();
+            dpiTimer.Dispose();
+            // Caller hides/disposes NotifyIcon before disposing its custom resources.
+            ReleaseCurrent();
+        }
+    }
+
+    // Runs only from SelfTest.cmd. Test images are temporary and are never installed.
+    public static class TrayIconSelfTest
+    {
+        [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int cx, int cy, uint step, IntPtr brush, uint flags);
+        private static void Check(bool condition, string name)
+        {
+            if (!condition) throw new InvalidOperationException("Icon self-test failed: " + name);
+            Console.WriteLine("[PASS] " + name);
+        }
+        private static void WritePng(string path, Color color, int w, int h)
+        {
+            using (Bitmap b = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(b)) g.Clear(color);
+                b.Save(path, ImageFormat.Png);
+            }
+        }
+        [DllImport("gdi32.dll", SetLastError = true)] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll", SetLastError = true)] private static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [DllImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GdiFlush();
+        private static Bitmap PaintIcon(Icon icon, Color background)
+        {
+            int w = icon.Width, h = icon.Height;
+            IntPtr dc = IntPtr.Zero, dib = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                dc = CreateCompatibleDC(IntPtr.Zero);
+                if (dc == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                OwnedTrayIcon.BitmapInfo info = new OwnedTrayIcon.BitmapInfo { size = 40, width = w, height = -h, planes = 1, bitCount = 32 };
+                IntPtr bits;
+                dib = OwnedTrayIcon.CreateDIBSection(dc, ref info, 0, out bits, IntPtr.Zero, 0);
+                if (dib == IntPtr.Zero || bits == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                old = SelectObject(dc, dib);
+                if (old == IntPtr.Zero || old == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                int[] data = new int[w * h];
+                for (int i = 0; i < data.Length; i++) data[i] = background.ToArgb();
+                Marshal.Copy(data, 0, bits, data.Length);
+                if (!DrawIconEx(dc, 0, 0, icon.Handle, w, h, 0, IntPtr.Zero, 3))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                GdiFlush();
+                Marshal.Copy(bits, data, 0, data.Length);
+                Bitmap result = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+                try
+                {
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < w; x++) result.SetPixel(x, y, Color.FromArgb(data[y * w + x] | unchecked((int)0xFF000000)));
+                    return result;
+                }
+                catch { result.Dispose(); throw; }
+            }
+            finally
+            {
+                if (dc != IntPtr.Zero && old != IntPtr.Zero && old != new IntPtr(-1)) SelectObject(dc, old);
+                if (dc != IntPtr.Zero) DeleteDC(dc);
+                if (dib != IntPtr.Zero) OwnedTrayIcon.DeleteObject(dib);
+            }
+        }
+        public static void Run()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "DuDriveClipClipper-IconTest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(root);
+            string preferred = Path.Combine(root, "Icon.png"), alternate = Path.Combine(root, "Icon");
+            NotifyIcon tray = null;
+            TrayIconController controller = null;
+            try
+            {
+                tray = new NotifyIcon();
+                tray.Icon = SystemIcons.Information;
+                controller = new TrayIconController(tray, root);
+                Check(controller.Reload() == IconReloadResult.Default && !controller.IsCustom, "Missing files: default icon");
+                WritePng(alternate, Color.FromArgb(128, 255, 0, 0), 64, 32);
+                Check(controller.Reload() == IconReloadResult.Custom && controller.IsCustom, "Extensionless PNG loads");
+                using (Bitmap src = TrayPng.Load(root))
+                using (Bitmap render = TrayPng.Render(src, new Size(32, 32)))
+                {
+                    Color center = render.GetPixel(16, 16);
+                    Check(render.Width == 32 && render.Height == 32 && render.GetPixel(16, 2).A == 0 &&
+                        render.GetPixel(16, 29).A == 0 && render.GetPixel(3, 16).A > 100,
+                        "Aspect ratio, centering and transparent padding");
+                    Check(center.A >= 124 && center.A <= 132 && center.R >= 245, "Premultiplied alpha rendering");
+                    using (OwnedTrayIcon native = OwnedTrayIcon.Create(render))
+                    using (Bitmap dark = PaintIcon(native.Value, Color.Black))
+                    using (Bitmap light = PaintIcon(native.Value, Color.White))
+                    {
+                        Color d = dark.GetPixel(16, 16), l = light.GetPixel(16, 16);
+                        Check(native.Value.Size == new Size(32, 32) && dark.GetPixel(16, 2).ToArgb() == Color.Black.ToArgb() &&
+                            light.GetPixel(16, 2).ToArgb() == Color.White.ToArgb() && d.R >= 112 && d.R <= 144 && d.G <= 10 &&
+                            l.R >= 240 && l.G >= 112 && l.G <= 144,
+                            "Native HICON: transparency and semi-transparent pixels on black/white");
+                    }
+                }
+                using (FileStream exclusive = new FileStream(alternate, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    Icon previous = tray.Icon;
+                    Check(controller.Reload() == IconReloadResult.Failed && Object.ReferenceEquals(tray.Icon, previous),
+                        "File unlocked after loading; temporary write lock retains old icon");
+                }
+                WritePng(preferred, Color.Blue, 32, 64);
+                using (Bitmap src = TrayPng.Load(root)) Check(src.GetPixel(16, 32).B >= 250, "Icon.png takes priority");
+                Check(controller.Reload() == IconReloadResult.Custom, "Replace valid icon without restarting");
+                Icon prior = tray.Icon;
+                File.WriteAllText(preferred, "this is not a PNG");
+                Check(controller.Reload() == IconReloadResult.Failed && controller.IsCustom && Object.ReferenceEquals(prior, tray.Icon),
+                    "Corrupt preferred file keeps current icon; no silent fallback");
+                // DPI rerender must use cached source even when files are corrupt or missing.
+                controller.RefreshSize(new Size(24, 24));
+                Check(tray.Icon.Size == new Size(24, 24) && controller.IsCustom, "DPI resize to 24 px from cached source");
+                controller.RefreshSize(new Size(40, 40));
+                Check(tray.Icon.Size == new Size(40, 40) && controller.IsCustom, "DPI resize to 40 px from cached source");
+                File.Delete(preferred);
+                Check(controller.Reload() == IconReloadResult.Custom, "Fallback to extensionless PNG when preferred file removed");
+                bool repeated = true;
+                for (int i = 0; i < 20; i++) if (controller.Reload() != IconReloadResult.Custom) repeated = false;
+                Check(repeated && controller.IsCustom, "20 successive reloads");
+                File.Delete(alternate);
+                Check(controller.Reload() == IconReloadResult.Default && !controller.IsCustom, "Both files removed: return to default icon");
+                File.WriteAllText(preferred, "bad PNG");
+                prior = tray.Icon;
+                Check(controller.Reload() == IconReloadResult.Failed && !controller.IsCustom && Object.ReferenceEquals(prior, tray.Icon),
+                    "Bad PNG on default icon: default retained");
+            }
+            finally
+            {
+                try { if (tray != null) tray.Dispose(); }
+                finally
+                {
+                    try { if (controller != null) controller.Dispose(); }
+                    finally { Directory.Delete(root, true); }
+                }
+            }
+        }
+    }
+
     public sealed class TrayApp : ApplicationContext
     {
         private readonly ClipboardWindow listener;
         private readonly Timer timer;
         private readonly NotifyIcon icon;
+        private readonly TrayIconController trayIcons;
+        private readonly ToolStripMenuItem reloadIconItem;
         private readonly ContextMenuStrip menu;
         private readonly ToolStripMenuItem pauseItem;
         private bool paused;
@@ -296,7 +748,7 @@ namespace BaiduPanClipboardCleaner
         private readonly ToolStripMenuItem restoreItem;
         private readonly ToolStripMenuItem statusItem;
 
-        public TrayApp(Func<bool> enabled, Func<Task> history, Func<Task, Task> topText)
+        public TrayApp(Func<bool> enabled, Func<Task> history, Func<Task, Task> topText, string root)
         {
             historyEnabled = enabled; beginHistory = history; beginTopText = topText;
             timer = new Timer();
@@ -306,6 +758,7 @@ namespace BaiduPanClipboardCleaner
             listener.Changed += OnClipboardChanged;
 
             menu = new ContextMenuStrip();
+            menu.ShowItemToolTips = true;
             statusItem = new ToolStripMenuItem("等待复制百度网盘分享文本");
             statusItem.Enabled = false;
             menu.Items.Add(statusItem);
@@ -321,6 +774,10 @@ namespace BaiduPanClipboardCleaner
             restoreItem.Click += OnRestore;
             menu.Items.Add(restoreItem);
             menu.Items.Add(new ToolStripSeparator());
+            reloadIconItem = new ToolStripMenuItem("重新加载图标");
+            reloadIconItem.Click += OnReloadIcon;
+            menu.Items.Add(reloadIconItem);
+            menu.Items.Add(new ToolStripSeparator());
             ToolStripMenuItem exitItem = new ToolStripMenuItem("退出");
             exitItem.Click += OnExit;
             menu.Items.Add(exitItem);
@@ -328,6 +785,8 @@ namespace BaiduPanClipboardCleaner
             icon.Icon = SystemIcons.Information;
             icon.ContextMenuStrip = menu;
             icon.Text = "百度网盘剪贴板清理（运行中）";
+            trayIcons = new TrayIconController(icon, root);
+            UpdateIconFeedback(trayIcons.Reload(), false);
             icon.Visible = true;
             // Only react to new copies; do not destroy a restored history item at startup.
         }
@@ -470,6 +929,23 @@ namespace BaiduPanClipboardCleaner
             catch { statusItem.Text = "恢复失败，请从 Win+V 选择原文"; }
         }
 
+        private void OnReloadIcon(object sender, EventArgs e)
+        {
+            UpdateIconFeedback(trayIcons.Reload(), true);
+        }
+        private void UpdateIconFeedback(IconReloadResult result, bool notify)
+        {
+            string message = result == IconReloadResult.Custom ? "已加载自定义 PNG 图标" :
+                result == IconReloadResult.Default ? "未找到 Icon.png 或 Icon，已使用默认图标" :
+                "加载失败，保留原有效图标：" + trayIcons.LastError;
+            reloadIconItem.ToolTipText = message;
+            if (notify)
+            {
+                try { icon.ShowBalloonTip(2500, "重新加载图标", message, result == IconReloadResult.Failed ? ToolTipIcon.Warning : ToolTipIcon.Info); }
+                catch { /* Feedback must never interfere with clipboard monitoring. */ }
+            }
+        }
+
         private void OnExit(object sender, EventArgs e)
         {
             ExitThread();
@@ -480,25 +956,36 @@ namespace BaiduPanClipboardCleaner
             timer.Stop();
             timer.Dispose();
             listener.Dispose();
-            icon.Visible = false;
-            icon.Dispose();
-            menu.Dispose();
+            try
+            {
+                icon.Visible = false;
+                icon.Dispose();
+            }
+            finally
+            {
+                trayIcons.Dispose();
+                menu.Dispose();
+            }
             base.ExitThreadCore();
         }
     }
 
     public static class Program
     {
-        public static void Start(Func<bool> enabled, Func<Task> history, Func<Task, Task> topText)
+        public static void Start(Func<bool> enabled, Func<Task> history, Func<Task, Task> topText, string root)
         {
             // Per-monitor V2; older Windows versions may not support this API.
-            try { Win32.SetProcessDpiAwarenessContext(new IntPtr(-4)); }
+            try
+            {
+                if (!Win32.SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                    Win32.SetThreadDpiAwarenessContext(new IntPtr(-4));
+            }
             catch (EntryPointNotFoundException) { }
             catch (DllNotFoundException) { }
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new TrayApp(enabled, history, topText));
+            Application.Run(new TrayApp(enabled, history, topText, root));
         }
     }
 }
@@ -540,6 +1027,9 @@ namespace BaiduPanClipboardCleaner
         }
         Write-Host "`nTests: $passed / $($tests.Count) passed"
         if ($passed -ne $tests.Count) { exit 1 }
+        Write-Host "`nTray icon self-tests:"
+        [BaiduPanClipboardCleaner.TrayIconSelfTest]::Run()
+        Write-Host "Tray icon self-tests passed."
         exit 0
     }
 
@@ -578,7 +1068,7 @@ namespace BaiduPanClipboardCleaner
         $method = $script:asTask.MakeGenericMethod([string])
         return $method.Invoke($null, @($op))
     }
-    [BaiduPanClipboardCleaner.Program]::Start($enabled, $history, $topText)
+    [BaiduPanClipboardCleaner.Program]::Start($enabled, $history, $topText, $PSScriptRoot)
 }
 catch {
     $details = $_.Exception.ToString()
